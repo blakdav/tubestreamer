@@ -193,6 +193,7 @@ def list_videos():
         if not filepath or not os.path.exists(filepath):
             continue
         age_days = (now - entry.get("downloaded_at", now)) / 86400
+        youtube_id = YOUTUBE_ID.search(entry.get("url") or "")
         expires_in = days - age_days
         result.append({
             "filename": filename,
@@ -205,6 +206,9 @@ def list_videos():
             "size_mb": round(os.path.getsize(filepath) / 1024 / 1024, 1),
             "has_comments": os.path.exists(sidecar_paths(filename)[0]),
             "has_url": bool(entry.get("url")),
+            # For apps that look the video up elsewhere (Vidscribe asks
+            # SponsorBlock for its ad times); None for non-YouTube links.
+            "video_id": youtube_id.group(1) if youtube_id else None,
             "category": folder_of(filename),
             "sort_reason": entry.get("sort_reason", ""),
             "channel": entry.get("channel", ""),
