@@ -272,12 +272,14 @@ def load_queue():
         jobs_cond.notify_all()
 
 
-def new_job(url, kind="video", filename="", title="", mode="top", category=""):
+def new_job(url, kind="video", filename="", title="", mode="top", category="", sources=None):
     """kind "video" downloads url; kind "comments" only fetches comments for
     an already-downloaded file; kind "sort" files an already-downloaded video
     into a category folder. category: a folder picked when queueing ("" =
-    sort automatically)."""
+    sort automatically). sources: what the browser extension saw on the page
+    (see clean_sources), tried when yt-dlp can't use the page link itself."""
     return {
+        "sources": sources or {},
         "id": uuid.uuid4().hex[:12],
         "kind": kind,
         "mode": mode,
@@ -326,9 +328,158 @@ def remove_partials(base):
                 pass
 
 
+# ---------------------------------------------------------------------------
+# Any site, not just YouTube
+#
+# yt-dlp knows ~1800 sites by name and tries a generic "find the <video> in
+# the HTML" pass on the rest. Pages that build their player with JavaScript,
+# put it in an iframe, or need you logged in defeat that, so the browser
+# extension also sends what it saw in the tab:
+#   frames:  URLs of embedded players (iframes), e.g. a Vimeo or JW Player embed
+#   media:   video/stream URLs the page loaded (HLS .m3u8, DASH .mpd, .mp4 ...)
+#   title:   the tab title, used to name files when the stream has no title
+#   user_agent, plus cookies for the page's sites (see write_cookiefile)
+# They're tried in that order after the page link itself; the first one that
+# yt-dlp can read wins. DRM-protected services (Netflix and the like) can't
+# be downloaded either way.
+# ---------------------------------------------------------------------------
+
+FOUND_VIA_NOTE = {"embed": " (from the embedded player)", "stream": " (from the page's video stream)"}
+MAX_SOURCES = 12
+
+
+def _http_urls(items):
+    out = []
+    for u in items or []:
+        u = str(u or "").strip()
+        if re.match(r"https?://", u) and len(u) < 8000 and u not in out:
+            out.append(u)
+    return out[:MAX_SOURCES]
+
+
+def clean_sources(data):
+    """The extension's page details from a queue request, or {}."""
+    page = data.get("page")
+    if not isinstance(page, dict):
+        return {}
+    media = page.get("media") or []
+    out = {
+        "title": str(page.get("title") or "")[:300],
+        "frames": _http_urls(page.get("frames")),
+        "media": _http_urls(m.get("url") if isinstance(m, dict) else m for m in media),
+        "user_agent": str(page.get("user_agent") or "")[:500],
+    }
+    return {k: v for k, v in out.items() if v}
+
+
+def write_cookiefile(text):
+    """Cookies arrive as a Netscape cookies.txt from the extension: written to
+    a private temp file for this one download and deleted after (never saved
+    in the queue file; a retry or restart goes without them)."""
+    if not text or not isinstance(text, str):
+        return None
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="ts-cookies-", suffix=".txt")
+    with os.fdopen(fd, "w") as f:
+        if not text.startswith("# Netscape"):
+            f.write("# Netscape HTTP Cookie File\n")
+        f.write(text)
+    return path
+
+
+def youtube_in_link(url):
+    """Sites that wrap a YouTube player carry its id in their own link, e.g.
+    https://learn.example.com/watch/youtube/?id=S5Q8Mb-pYCQ. If the link
+    mentions YouTube and a query value looks like a video id, try that video
+    (works for pasted and phone links too, where no extension sends the
+    player). Returns [] or one watch URL."""
+    if "youtu" not in (url or "").lower() or YOUTUBE_ID.search(url):
+        return []
+    from urllib.parse import urlparse, parse_qsl
+    for _, value in parse_qsl(urlparse(url).query):
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", value) and re.search(r"\d", value) and re.search(r"[A-Za-z]", value):
+            return [f"https://www.youtube.com/watch?v={value}"]
+    return []
+
+
+def find_video(job, ydl_opts, url, sources):
+    """(ydl, info, how) for the first source yt-dlp can read: the link itself
+    ("page"), an embedded player ("embed") or a stream the page loaded
+    ("stream"). The caller closes ydl. Raises the page's own error if nothing
+    works."""
+    tries = [(url, "page")] + [(f, "embed") for f in sources.get("frames", []) if f != url] \
+        + [(y, "embed") for y in youtube_in_link(url) if y not in sources.get("frames", [])] \
+        + [(m, "stream") for m in sources.get("media", [])]
+    errors = []
+    for i, (candidate, how) in enumerate(tries):
+        if job.get("_cancel"):
+            raise DownloadCancelled()
+        if i:
+            update_job(job, msg=f"Trying {how} {i} of {len(tries) - 1}...")
+        # Embeds and streams usually check where they're played from. A new
+        # YoutubeDL per try: it fixes its headers at the first request
+        opts = copy.deepcopy({k: v for k, v in ydl_opts.items() if k != "progress_hooks"})
+        opts["progress_hooks"] = ydl_opts["progress_hooks"]
+        if how != "page":
+            opts["http_headers"] = {**opts.get("http_headers", {}), "Referer": url}
+        ydl = yt_dlp.YoutubeDL(opts)
+        try:
+            info = ydl.extract_info(candidate, download=False)
+        except Exception as e:
+            ydl.close()
+            if isinstance(e, DownloadCancelled) or job.get("_cancel"):
+                raise DownloadCancelled()
+            errors.append(str(e).replace("ERROR: ", "", 1))
+            continue
+        # A playlist page (noplaylist only applies to known sites): take the
+        # first video rather than fail
+        if info.get("_type") == "playlist":
+            entries = [e for e in info.get("entries") or [] if e]
+            if not entries:
+                ydl.close()
+                continue
+            info = entries[0]
+        if info.get("formats") or info.get("url"):
+            return ydl, info, how
+        ydl.close()
+    if len(tries) == 1 and errors and "Unsupported URL" in errors[0]:
+        raise RuntimeError("No video found on this page. Send it with the browser extension "
+                           "while the video is playing, so it can see the player's stream.")
+    if len(tries) > 1 and len(errors) > 1:
+        raise RuntimeError(f"{errors[0]} Also tried {len(tries) - 1} video source(s) the page "
+                           f"loaded; the last said: {errors[-1]}")
+    raise RuntimeError(errors[0] if errors else "No video found on this page.")
+
+
+def site_name(url):
+    host = re.sub(r"^www\.", "", (re.match(r"https?://([^/:?#]+)", url or "") or [None, ""])[1].lower())
+    return host
+
+
+def fill_from_page(info, url, sources):
+    """A bare stream or generic page has no real title or channel: use the
+    tab title, and the site as the "channel", so sorting can learn per site."""
+    generic = {"", "index", "master", "playlist", "manifest", "video", "videoplayback", "chunklist"}
+    title = info.get("title") or ""
+    # "generic"/"html5": yt-dlp found a bare video, so its title is just the
+    # file or page name; a site yt-dlp knows (a Vimeo embed) keeps its own
+    if sources.get("title") and (title.lower() in generic or title == info.get("id")
+                                 or info.get("extractor") in ("generic", "html5", None)):
+        info["title"] = sources["title"]
+    site = site_name(url)
+    if site and not (info.get("channel") or info.get("uploader")):
+        info["uploader"] = site
+        info["uploader_id"] = info.get("uploader_id") or site
+    info["webpage_url"] = url
+    # Bare streams have no date; the file name starts with one
+    info.setdefault("upload_date", time.strftime("%Y%m%d"))
+
+
 def run_job(job):
     url = job["url"]
+    sources = job.get("sources") or {}
     base = None
+    cookiefile = write_cookiefile(job.pop("_cookies", ""))
 
     def progress_hook(d):
         if job.get("_cancel"):
@@ -336,6 +487,11 @@ def run_job(job):
         if d["status"] == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             if not total:
+                # HLS/DASH streams often only report fragments
+                frag, frags = d.get("fragment_index"), d.get("fragment_count")
+                if frag and frags:
+                    pct = int(frag * 100 / frags)
+                    update_job(job, progress=pct, msg=f"{pct}% (part {frag} of {frags})")
                 return
             pct = int(float(d.get("downloaded_bytes", 0)) / float(total) * 100)
             speed = (d.get("_speed_str") or "").strip()
@@ -353,11 +509,17 @@ def run_job(job):
         "noplaylist": True,
         "progress_hooks": [progress_hook],
     }
+    if cookiefile:
+        ydl_opts["cookiefile"] = cookiefile
+    if sources.get("user_agent"):
+        ydl_opts["http_headers"] = {"User-Agent": sources["user_agent"]}
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            update_job(job, msg="Fetching video info...")
-            info = ydl.extract_info(url, download=False)
+        update_job(job, msg="Fetching video info...")
+        ydl, info, how = find_video(job, ydl_opts, url, sources)
+        with ydl:
+            if how != "page" or info.get("extractor") in ("generic", "html5"):
+                fill_from_page(info, url, sources)
             title = info.get("title", "Unknown")
             duration = info.get("duration", 0)
             thumbnail = info.get("thumbnail", "")
@@ -400,12 +562,20 @@ def run_job(job):
                 "channel": info.get("channel") or info.get("uploader") or "",
                 "channel_id": info.get("channel_id") or info.get("uploader_id") or "",
                 "sort_reason": reason,
+                # "page": yt-dlp read the link itself, so it can be fetched
+                # again for comments or re-sorting. "embed"/"stream": found
+                # by the extension (a player inside the page, or the video
+                # stream it loaded), which usually expires
+                "found_via": how,
             }
             save_db(db)
-        finish_job(job, "done", "Download complete", progress=100, filename=filename)
+        finish_job(job, "done", "Download complete" + FOUND_VIA_NOTE.get(how, ""),
+                   progress=100, filename=filename)
         # Comments get their own queue item (and worker), so the next video
-        # starts right away instead of waiting for them
-        if load_config().get("comments_enabled", True):
+        # starts right away instead of waiting for them. Only for sites
+        # yt-dlp knows; a bare stream has none.
+        if load_config().get("comments_enabled", True) and how == "page" \
+                and info.get("extractor") != "generic":
             queue_comments([filename], total_on_site=result_info.get("comment_count"))
 
     except Exception as e:
@@ -416,6 +586,12 @@ def run_job(job):
         else:
             msg = str(e).replace("ERROR: ", "", 1)
             finish_job(job, "error", msg)
+    finally:
+        if cookiefile:
+            try:
+                os.remove(cookiefile)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -729,7 +905,7 @@ def run_sort_job(job):
         return
     try:
         extra = {}
-        if entry.get("url"):
+        if entry.get("url") and entry.get("found_via", "page") == "page":
             update_job(job, msg="Fetching video info...")
             opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -739,9 +915,12 @@ def run_sort_job(job):
             extra = {"channel": info.get("channel") or info.get("uploader") or "",
                      "channel_id": info.get("channel_id") or info.get("uploader_id") or ""}
         else:
-            # Found on disk with no source link: the title is all there is
+            # Found on disk with no source link, or from a stream that has
+            # likely expired: the saved title and site are all there is
             update_job(job, msg="Choosing a folder (title only)...")
-            category, reason = choose_category(job, {"title": entry.get("title", "")})
+            category, reason = choose_category(job, {"title": entry.get("title", ""),
+                                                     "uploader": entry.get("channel", ""),
+                                                     "uploader_id": entry.get("channel_id", "")})
         if job.get("_cancel"):
             raise DownloadCancelled()
         if not category:
@@ -907,8 +1086,12 @@ def add_to_queue():
     category = str(data.get("category") or "").strip()
     if category and not sorter.valid_name(category):
         return jsonify({"error": "Invalid category name"}), 400
+    # Page details from the browser extension, for a single link
+    sources = clean_sources(data) if len(urls) == 1 else {}
     with jobs_cond:
-        added = [new_job(u, category=category) for u in urls]
+        added = [new_job(u, category=category, sources=sources) for u in urls]
+        if len(added) == 1 and isinstance(data.get("cookies"), str):
+            added[0]["_cookies"] = data["cookies"][:200_000]
         jobs.extend(added)
         save_queue()
         jobs_cond.notify_all()
@@ -939,7 +1122,8 @@ def retry_job(job_id):
             return jsonify({"error": "Not retryable"}), 400
         jobs.remove(job)
         fresh = new_job(job["url"], job.get("kind", "video"), job.get("filename", ""),
-                        job.get("title", ""), job.get("mode", "top"), job.get("category", ""))
+                        job.get("title", ""), job.get("mode", "top"), job.get("category", ""),
+                        job.get("sources"))
         jobs.append(fresh)
         save_queue()
         jobs_cond.notify_all()
@@ -961,7 +1145,9 @@ def video_key(url):
     """Compare links by YouTube video id, so youtu.be, shorts, playlist and
     tracking-parameter variants of the same video match; other sites by URL."""
     m = YOUTUBE_ID.search(url or "")
-    return ("yt", m.group(1)) if m else ("url", (url or "").strip())
+    if m:
+        return ("yt", m.group(1))
+    return ("url", (url or "").strip().split("#")[0].rstrip("/"))
 
 
 @app.route("/api/status", methods=["GET"])

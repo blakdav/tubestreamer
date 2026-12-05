@@ -1,6 +1,6 @@
 # TubeStreamer
 
-A self-hosted web app that downloads YouTube videos directly to a folder on your NAS, ready for Plex. Paste a link from your phone, it downloads in the background, and old videos are automatically cleaned up after a configurable number of days.
+A self-hosted web app that downloads videos (YouTube, and almost any other site with a video player) directly to a folder on your NAS, ready for Plex. Paste a link from your phone, it downloads in the background, and old videos are automatically cleaned up after a configurable number of days.
 
 ## Stack
 
@@ -98,6 +98,37 @@ A Shortcut puts **Send to TubeStreamer** in the share sheet of the YouTube app a
 Then in YouTube: **Share → More (…) → Send to TubeStreamer**. The phone has to be able to reach the server, so be on home Wi-Fi or the VPN. Turning on *On Demand* in the WireGuard app makes that automatic.
 
 The API accepts several links in one go too: `{"urls": ["...", "..."]}`.
+
+---
+
+## Other sites
+
+yt-dlp knows about 1,800 sites by name and tries a generic "find the `<video>` in the page" pass on everything else, so pasting a link often just works. Pages that build their player with JavaScript, put it in an iframe, or need you logged in defeat that. For those, a browser extension can send what the tab actually played, and TubeStreamer tries each source in turn:
+
+1. the page link itself
+2. embedded players (iframes) on the page, e.g. a Vimeo embed
+3. video streams the page loaded (HLS `.m3u8`, DASH `.mpd`, `.mp4` files), requested with the page as Referer
+
+The first that works is downloaded. Files from steps 2–3 are named after the tab title and use the site name as their "channel", so moving one teaches the sorter that site's folder. The queue shows which step it came from. Comments are only fetched for sites yt-dlp knows, and re-sorting uses the saved title, since stream links expire.
+
+API: add a `page` object (and optional `cookies`) to a single-link request:
+
+```json
+{
+  "url": "https://example.com/watch/123",
+  "page": {
+    "title": "Tab title",
+    "frames": ["https://player.example.net/embed/123"],
+    "media": [{"url": "https://cdn.example.net/123/master.m3u8"}],
+    "user_agent": "Mozilla/5.0 ..."
+  },
+  "cookies": "# Netscape HTTP Cookie File\n..."
+}
+```
+
+`cookies` (cookies.txt format) are written to a private temp file for that one download, deleted afterward, and never stored in the queue file, so a Retry or a restart runs without them. DRM-protected services (Netflix and the like) can't be downloaded.
+
+The bundled `extension/` sends just the link. A browser extension that collects the `page` details (streams via `webRequest`, iframes via `webNavigation`, cookies via `cookies`) is what makes step 2–3 work.
 
 ---
 
@@ -284,5 +315,5 @@ docker compose up -d
 ## Notes
 
 - Downloads best available MP4. ffmpeg merges video and audio tracks automatically.
-- Only single video URLs are supported — no playlist handling.
+- Only single video URLs are supported — no playlist handling (a page that turns out to be a list downloads its first video).
 - The `.ytdl_db.json` file is the source of truth for the video list. If you manually delete a file from disk, it will be removed from the UI on the next refresh.
